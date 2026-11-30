@@ -7,18 +7,19 @@ issue_tracker: https://github.com/WeiLanRobot/pay_kit/issues
 documentation: https://github.com/WeiLanRobot/pay_kit#readme
 
 environment:
-  sdk: ">=3.3.4 <4.0.0"
-  flutter: ">=3.19.6"
+  sdk: ">=3.8.0 <4.0.0"
+  flutter: ">=3.32.0"
 
 dependencies:
   flutter:
     sdk: flutter
 
+  uuid: ^4.5.1
+  shared_preferences: ^2.5.3
+
   # iOS 内购
-  crypto: ^3.0.3
-  path_provider: ^2.1.2
-  sqflite: ^2.3.3
-  uuid: ^4.3.3
+  in_app_purchase: ^3.2.0
+  in_app_purchase_storekit: ^0.3.14
 
   # 支付宝支付
   alipay_payment: ^1.1.2
@@ -30,14 +31,8 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^4.0.0
-  sqflite_common_ffi: '>=2.3.2 <2.4.0'
-  sqlite3: ^2.4.3
 
 flutter:
-  plugin:
-    platforms:
-      ios:
-        pluginClass: PayKitTransactionPlugin
   assets:
     - assets/icons/
 
