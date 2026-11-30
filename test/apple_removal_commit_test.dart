@@ -184,6 +184,101 @@ void main() {
     expect(pay.cachedReceiptCounts.queue, 0);
   });
 
+  for (final scenario in [
+    'last receipt',
+    'shared receipt',
+    'disputed charge',
+    'disputed observation'
+  ]) {
+    test('late removal preserves only required recovery evidence: $scenario',
+        () async {
+      store.paid('late', 'T', queue: 'T');
+      if (scenario == 'shared receipt') store.paid('other', 'U');
+      await pay.settle();
+      final observations = await pay.unmatched();
+      final id = observations.singleWhere((r) => r.transactionId == 'T').id;
+      final expected = {
+        for (final r in observations)
+          if (r.id != id || scenario.startsWith('disputed')) r.id,
+      };
+      final account = login();
+      store.failFinish = true;
+      await proveQueue(
+          pay,
+          AppleClaim(
+              appId: 'app',
+              environment: 'sandbox',
+              scope: 'A',
+              orderId: 'O',
+              productId: 'sku',
+              reportedTransactionId: 'T',
+              verifiedTransactionId: 'T',
+              reference: 'server-T',
+              observationId: id));
+      await pay.settle();
+      final charge = (await account.lookup('O'))!.charges.single;
+      expect(charge.disposition, 'delivered');
+      expect(charge.finishPending, isTrue);
+      if (scenario == 'disputed charge') {
+        await db.write((tx) => tx.rawUpdate(
+            "UPDATE purchase SET conflict=1,reason='identityConflict' WHERE reportedId='T'"));
+      } else if (scenario == 'disputed observation') {
+        await db.write((tx) => tx.update(
+            'recovery.observation', {'reason': 'queueProofConflict'},
+            where: 'id=?', whereArgs: [id]));
+      }
+      store.paid('late', 'T', queue: 'T', removed: true);
+      await pay.settle();
+
+      Future<void> check(AppleAccount account) async {
+        expect(
+            (await account.lookup('O'))!.charges.single.finishPending, isFalse);
+        await db.read((tx) async {
+          final links =
+              await tx.query('recovery.candidate', columns: ['observation']);
+          expect(links.map((r) => r['observation']).toSet(), expected);
+          final bodies = await tx.query('recovery.body', columns: ['body']);
+          expect(bodies.map((r) => r['body']),
+              expected.isEmpty ? isEmpty : ['same-app-receipt']);
+        });
+      }
+
+      await check(account);
+      await close();
+      await open();
+      final next = login();
+      await pay.retryPending();
+      await pay.settle();
+      await check(next);
+    });
+  }
+
+  for (final delayed in [false, true]) {
+    test('authorized legacy handoff releases its receipt (delayed=$delayed)',
+        () async {
+      final owner = Object();
+      final receipts = <String>[];
+      pay.attachLegacy(owner, (r) async => receipts.add(r), (_, __) {}, (_) {});
+      await pay.buyLegacy(owner, 'sku', 'order');
+      store.paid('legacy', 'T', queue: 'T');
+      await pay.settle();
+      expect(
+          await db.read((tx) => tx.query('recovery.candidate')), hasLength(1));
+
+      store.failFinish = delayed;
+      store.paid('legacy', 'T', queue: 'T', token: 'order');
+      await pay.settle();
+      expect(receipts, ['same-app-receipt']);
+      expect(store.calls, ['legacy']);
+      if (delayed) {
+        expect(await db.read((tx) => tx.query('recovery.body')), hasLength(1));
+        store.paid('legacy', 'T', queue: 'T', token: 'order', removed: true);
+        await pay.settle();
+      }
+      expect(await db.read((tx) => tx.query('recovery.body')), isEmpty);
+    });
+  }
+
   test('removal releases only this cold handle and its observation bytes',
       () async {
     store.paid('one', 'T', queue: 'T');

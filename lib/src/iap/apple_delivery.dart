@@ -104,6 +104,9 @@ const _boundToEvidenceCharge =
     '''o.boundEnvironment=(SELECT environment FROM meta)
   AND (o.boundPurchase=x.purchaseId OR o.boundPurchase IN
     (SELECT id FROM purchase_redirect WHERE purchaseId=x.purchaseId))''';
+const _undisputedObservation = '''(o.reason IS NULL OR o.reason NOT IN
+    ('originalSubmissionConflict','queueProofConflict','identityConflict',
+     'environmentConflict','environmentRejected','compatibilityTransferred'))''';
 const _canDeliverEvidence = '''(
   NOT EXISTS(SELECT 1 FROM recovery.observation o
     WHERE o.reason IN ('originalSubmissionConflict','queueProofConflict') AND $_boundToEvidenceCharge)
@@ -111,8 +114,7 @@ const _canDeliverEvidence = '''(
     JOIN recovery.observation o ON o.id=c.observation
     WHERE c.hash=x.hash AND $_boundToEvidenceCharge AND o.status='paid'
       AND (o.generation NOT IN ('verified','candidate','compatibility') OR o.originLinked=1)
-      AND (o.reason IS NULL OR o.reason NOT IN ('originalSubmissionConflict','queueProofConflict','identityConflict',
-          'environmentConflict','environmentRejected','compatibilityTransferred')))
+      AND $_undisputedObservation)
 )''';
 
 Future<_Row?> _verifierInput(
@@ -1024,11 +1026,14 @@ extension _AppleDelivery on ApplePayments {
       final authorities = await db.rawQuery(
           'SELECT itemId FROM recovery.finish_authority WHERE generation=? AND objectKey=? AND environment=?',
           [_generation, object, _configured ? _environment : 'compat']);
-      final keys = {
-        for (final entry in _live.entries)
-          if (_handleKey(entry.value) == object) entry.key,
+      final authorizedKeys = {
         for (final row in authorities)
           _handleAliases[row['itemId']] ?? row['itemId'] as String,
+      };
+      final keys = {
+        ...authorizedKeys,
+        for (final entry in _live.entries)
+          if (_handleKey(entry.value) == object) entry.key,
         if (observation != null)
           for (final row in await db.query('queue_item',
               columns: ['id'],
@@ -1053,6 +1058,10 @@ extension _AppleDelivery on ApplePayments {
         }
         if (q['purchaseId'] case final String purchase) {
           await _discardCompletedEvidence(db, purchase);
+          if (observation != null) {
+            await _discardSettledCandidate(db, observation, purchase,
+                authorizedFinish: authorizedKeys.contains(key));
+          }
         }
       }
       if (observation != null) {
@@ -1081,6 +1090,33 @@ extension _AppleDelivery on ApplePayments {
           EXISTS(SELECT 1 FROM purchase WHERE id=? AND disposition IS NOT NULL AND conflict=0)
           AND NOT EXISTS(SELECT 1 FROM queue_item WHERE purchaseId=? AND finished=0)''',
           [id, id, id]);
+
+  // An independent removal can arrive after the purchase or its source was
+  // disputed. Only release evidence for the exact, still-settled binding.
+  Future<void> _discardSettledCandidate(
+      DatabaseExecutor db, String observation, String purchase,
+      {required bool authorizedFinish}) async {
+    final p = await _row(db, 'purchase', purchase);
+    final disposition = p?['disposition'];
+    // A legacy callback can authorize finish for this object without a server ACK.
+    final settled = const {'delivered', 'refunded'}.contains(disposition) ||
+        authorizedFinish && disposition == 'legacyHandedOff';
+    if (!settled || _chargeOnHold(p) || await _hasForeignSource(db, purchase)) {
+      return;
+    }
+    await db.rawDelete('''DELETE FROM recovery.candidate WHERE observation=?
+        AND EXISTS(SELECT 1 FROM recovery.observation o WHERE o.id=?
+          AND o.status='paid' AND o.boundEnvironment=? AND $_undisputedObservation
+          AND (o.actual IS NULL OR o.actual=o.boundEnvironment)
+          AND (o.boundPurchase=? OR o.boundPurchase IN
+            (SELECT id FROM purchase_redirect WHERE purchaseId=?)))''', [
+      observation,
+      observation,
+      _configured ? _environment : 'compat',
+      purchase,
+      purchase
+    ]);
+  }
 
   Future<void> _rememberRemoval(_Removal removed) {
     _removedItems[removed.key] = removed;
@@ -1163,8 +1199,13 @@ extension _AppleDelivery on ApplePayments {
         if (changed != 1) {
           throw StateError('StoreKit observation removal was not recorded');
         }
-        await db.delete('recovery.candidate',
-            where: 'observation=?', whereArgs: [observation]);
+        if (completedQueue?['purchaseId'] case final String purchase) {
+          await _discardSettledCandidate(db, observation, purchase,
+              authorizedFinish: true);
+        } else {
+          await db.delete('recovery.candidate',
+              where: 'observation=?', whereArgs: [observation]);
+        }
       }
       return (key: key, queue: completedQueue, observations: observations);
     });
