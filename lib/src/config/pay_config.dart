@@ -44,4 +44,7 @@ enum PayMessageKey {
   noProductToPurchase,
   /// 重复请求
   repeatRequest,
+  /// 此支付订单已结束
+  orderClosed,
+  awaitingConfirmation,
 }
