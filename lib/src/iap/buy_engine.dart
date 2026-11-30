@@ -1,10 +1,14 @@
-import 'dart:async';
 import 'dart:io';
+import 'dart:developer' show log;
+
+import 'package:flutter/services.dart';
 
 import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:in_app_purchase_storekit/in_app_purchase_storekit.dart';
 import 'package:in_app_purchase_storekit/store_kit_wrappers.dart';
 
+import 'apple_purchase_session.dart';
+import 'legacy_apple_checkout.dart';
 import '../config/pay_config.dart';
 import '../config/pay_config_holder.dart';
 
@@ -12,250 +16,236 @@ typedef ReceiptCallback = Function(String receipt);
 
 /// 苹果内购引擎
 class BuyEngine {
-  late StreamSubscription<List<PurchaseDetails>> _subscription;
-  late InAppPurchase _inAppPurchase;
-  List<ProductDetails> _products = [];
+  BuyEngine({InAppPurchase? store})
+    : _inAppPurchase = store ?? InAppPurchase.instance;
+  late final _legacy = LegacyAppleCheckout(
+    _inAppPurchase,
+    () => _observe(() => payConfigHolder.config.dismissLoading()),
+  );
+  ApplePurchaseSession? _orders;
+  final InAppPurchase _inAppPurchase;
 
   /// 防止重复点击购买
   bool _isPurchasing = false;
 
-  void initialize(ReceiptCallback? receiptCallback) async {
+  /// Use the same account/business scope after reopening the payment page.
+  /// Return true only after successful verification. False or an exception retains the receipt.
+  void initializeWithOrderId(
+    Future<bool> Function(String receipt, String orderId) onReceipt, {
+    required String scope,
+    void Function()? onOrderClosed,
+    void Function()? onReconciliationNeeded,
+  }) {
+    if (_legacy.listening || _orders != null) return;
     final config = payConfigHolder.config;
+    _orders = ApplePurchaseSession(
+      'pay_kit/buy_engine/${Uri.encodeComponent(scope)}',
+      () => true,
+      (orderId, receipt) => onReceipt(receipt, orderId),
+      () {},
+      (failure) {
+        if (failure == ApplePurchaseFailure.orderClosed &&
+            onOrderClosed != null) {
+          onOrderClosed();
+          return;
+        }
+        final message = switch (failure) {
+          ApplePurchaseFailure.cancelled => PayMessageKey.payCancel,
+          ApplePurchaseFailure.awaitingConfirmation =>
+            PayMessageKey.awaitingConfirmation,
+          ApplePurchaseFailure.orderClosed => PayMessageKey.orderClosed,
+          _ => PayMessageKey.payFailed,
+        };
+        config.showToast(config.getMessage(message), isTip: true);
+      },
+      _updateOrderLoading,
+      store: _inAppPurchase,
+      onReconciliationNeeded: onReconciliationNeeded,
+    )..listen();
+  }
 
-    _inAppPurchase = InAppPurchase.instance;
-
-    // iOS 平台初始化时清理未完成的交易
-    if (Platform.isIOS) {
-      await _clearPendingTransactions();
+  void _updateOrderLoading() {
+    final busy = _orders?.busy == true;
+    if (_isPurchasing == busy) return;
+    _isPurchasing = busy;
+    final config = payConfigHolder.config;
+    if (busy) {
+      config.showLoading();
+    } else {
+      config.dismissLoading();
     }
+  }
 
-    final Stream<List<PurchaseDetails>> purchaseUpdated = _inAppPurchase.purchaseStream;
-    _subscription = purchaseUpdated.listen(
-      (purchaseDetailsList) {
-        _listenToPurchaseUpdated(purchaseDetailsList, receiptCallback);
-      },
-      onDone: () {
-        config.dismissLoading();
-        _resetPurchaseState();
-        _subscription.cancel();
-      },
-      onError: (error) {
-        error.printError();
-        config.dismissLoading();
-        _resetPurchaseState();
-        config.showToast(config.getMessage(PayMessageKey.payFailed), isTip: true);
-        config.log("BuyEngine", "initialize: 支付失败，可重新支付");
-      },
+  bool get hasPendingReceipts => _orders?.hasPending ?? false;
+
+  Future<void> retryPendingReceipts() async {
+    await _orders?.retry();
+  }
+
+  /// Assign a server-confirmed unassigned transaction to this checkout scope.
+  Future<void> reconcileReceipt(String transactionId, String orderId) async {
+    final orders = _orders;
+    if (orders == null) {
+      throw StateError('Initialize an order-aware session first');
+    }
+    await orders.reconcileReceipt(transactionId, orderId);
+  }
+
+  static void _observe(void Function() observer) {
+    try {
+      observer();
+    } catch (error, stack) {
+      log(
+        'PayKit UI observer failed',
+        name: 'pay_kit',
+        error: error,
+        stackTrace: stack,
+      );
+    }
+  }
+
+  void initialize(
+    ReceiptCallback? receiptCallback, {
+    Iterable<String> legacyScopes = const [],
+  }) {
+    if (_legacy.listening || _orders != null) return;
+    _legacy.listen(
+      legacyScopes,
+      ApplePurchaseSession.purchasesForLegacy,
+      (purchase) => _deliverLegacy(purchase, receiptCallback),
+      () => _toast(PayMessageKey.payFailed),
     );
   }
 
-  /// 重置购买状态
-  void _resetPurchaseState() {
-    _isPurchasing = false;
-  }
-
-  /// 清理 iOS 支付队列中未完成的交易
-  Future<void> _clearPendingTransactions() async {
-    try {
-      final transactions = await SKPaymentQueueWrapper().transactions();
+  void _toast(PayMessageKey message) {
+    _observe(() {
       final config = payConfigHolder.config;
-
-      for (var transaction in transactions) {
-        config.log("BuyEngine",
-            "发现未完成交易: ${transaction.payment.productIdentifier}, 状态: ${transaction.transactionState}");
-
-        if (transaction.transactionState == SKPaymentTransactionStateWrapper.failed) {
-          await SKPaymentQueueWrapper().finishTransaction(transaction);
-          config.log("BuyEngine", "已清理失败交易: ${transaction.payment.productIdentifier}");
-        }
-      }
-    } catch (e) {
-      payConfigHolder.config.log("BuyEngine", "_clearPendingTransactions 异常: $e");
-    }
-  }
-
-  /// 购买前检查并清理该商品的待处理交易
-  Future<bool> _checkAndClearPendingForProduct(String productId) async {
-    try {
-      final transactions = await SKPaymentQueueWrapper().transactions();
-      final config = payConfigHolder.config;
-
-      final pendingForProduct = transactions
-          .where((t) => t.payment.productIdentifier == productId)
-          .toList();
-
-      if (pendingForProduct.isNotEmpty) {
-        config.log("BuyEngine", "发现该商品未完成的交易，正在清理: $productId");
-        for (var t in pendingForProduct) {
-          if (t.transactionState == SKPaymentTransactionStateWrapper.purchasing) {
-            config.log("BuyEngine", "该商品有正在进行的交易，请稍后再试");
-            return false;
-          }
-          await SKPaymentQueueWrapper().finishTransaction(t);
-          config.log("BuyEngine", "已清理该商品的待处理交易: $productId");
-        }
-      }
-      return true;
-    } catch (e) {
-      payConfigHolder.config.log("BuyEngine", "_checkAndClearPendingForProduct 异常: $e");
-      return true;
-    }
+      config.showToast(config.getMessage(message), isTip: true);
+    });
   }
 
   void buyProduct(String productId, String orderId) async {
-    final config = payConfigHolder.config;
-
-    if (_isPurchasing) {
-      config.log("BuyEngine", "buyProduct: 正在购买中，请勿重复点击");
-      config.showToast(config.getMessage(PayMessageKey.processing), isTip: true);
+    if (_isPurchasing || _legacy.busy) {
+      _toast(PayMessageKey.processing);
       return;
     }
-
-    _isPurchasing = true;
-    config.showLoading();
-
-    final bool available = await _inAppPurchase.isAvailable();
-    if (!available) {
-      config.dismissLoading();
-      _resetPurchaseState();
-      config.showToast(config.getMessage(PayMessageKey.unableConnectStore), isTip: true);
-      config.log("BuyEngine", "buyProduct: 无法连接到商店");
+    final orders = _orders;
+    if (orders != null) {
+      await orders.buy(orderId, productId);
       return;
     }
-
-    if (Platform.isIOS) {
-      final canProceed = await _checkAndClearPendingForProduct(productId);
-      if (!canProceed) {
-        config.dismissLoading();
-        _resetPurchaseState();
-        config.showToast(config.getMessage(PayMessageKey.processing), isTip: true);
+    if (!_legacy.begin(orderId)) {
+      _toast(PayMessageKey.processing);
+      return;
+    }
+    _observe(() => payConfigHolder.config.showLoading());
+    try {
+      final available = await _inAppPurchase.isAvailable();
+      if (!_legacy.owns(orderId)) return;
+      if (!available) {
+        _reject(orderId, PayMessageKey.unableConnectStore);
         return;
       }
-
-      final InAppPurchaseStoreKitPlatformAddition iosPlatformAddition =
-          _inAppPurchase.getPlatformAddition<InAppPurchaseStoreKitPlatformAddition>();
-      await iosPlatformAddition.setDelegate(_PaymentQueueDelegate());
-    }
-
-    final ProductDetailsResponse response = await _inAppPurchase.queryProductDetails({productId});
-
-    if (response.error != null) {
-      config.dismissLoading();
-      _resetPurchaseState();
-      config.showToast(config.getMessage(PayMessageKey.queryProductFailed), isTip: true);
-      config.log("BuyEngine", "buyProduct: 查询商品信息失败");
-      return;
-    }
-
-    if (response.productDetails.isEmpty) {
-      config.dismissLoading();
-      _resetPurchaseState();
-      config.showToast(config.getMessage(PayMessageKey.noProduct), isTip: true);
-      config.log("BuyEngine", "buyProduct: 暂无商品");
-      return;
-    }
-
-    if (response.notFoundIDs.isNotEmpty) {
-      config.dismissLoading();
-      _resetPurchaseState();
-      config.showToast(config.getMessage(PayMessageKey.productNotFound), isTip: true);
-      config.log("BuyEngine", "buyProduct: 无法找到指定的商品");
-      return;
-    }
-
-    _products = response.productDetails;
-    _startPurchase(productId, orderId);
-  }
-
-  void _startPurchase(String productId, String orderId) async {
-    final config = payConfigHolder.config;
-
-    if (_products.isNotEmpty) {
-      final productDetails = _products.firstWhere((product) => product.id == productId);
+      if (Platform.isIOS) {
+        await _inAppPurchase
+            .getPlatformAddition<InAppPurchaseStoreKitPlatformAddition>()
+            .setDelegate(_PaymentQueueDelegate());
+      }
+      final result = await _inAppPurchase.queryProductDetails({productId});
+      if (!_legacy.owns(orderId)) return;
+      if (result.error != null) {
+        _reject(orderId, PayMessageKey.queryProductFailed);
+        return;
+      }
+      if (result.productDetails.isEmpty) {
+        _reject(orderId, PayMessageKey.noProduct);
+        return;
+      }
+      if (result.notFoundIDs.isNotEmpty) {
+        _reject(orderId, PayMessageKey.noProductToPurchase);
+        return;
+      }
+      final product = result.productDetails.singleWhere(
+        (item) => item.id == productId,
+      );
+      await LegacyAppleCheckout.remember(orderId);
+      if (!_legacy.owns(orderId)) return;
+      bool started;
       try {
-        await _inAppPurchase.buyConsumable(
+        started = await _inAppPurchase.buyConsumable(
           purchaseParam: PurchaseParam(
-            productDetails: productDetails,
+            productDetails: product,
             applicationUserName: orderId,
           ),
         );
-      } catch (e) {
-        config.dismissLoading();
-        _resetPurchaseState();
-        config.showToast(config.getMessage(PayMessageKey.payFailed), isTip: true);
-        config.log("BuyEngine", "_startPurchase: ${e.toString()} 支付失败，可重新支付");
+      } on PlatformException catch (error) {
+        if (error.code != 'storekit_duplicate_product_object') rethrow;
+        started = false;
       }
-    } else {
-      config.dismissLoading();
-      _resetPurchaseState();
-      config.showToast(config.getMessage(PayMessageKey.noProductToPurchase), isTip: true);
-      config.log("BuyEngine", "_startPurchase: 当前没有商品无法购买");
+      if (!started && _legacy.owns(orderId)) {
+        await LegacyAppleCheckout.forgetRejected(orderId);
+        _reject(orderId, PayMessageKey.payFailed);
+      }
+    } catch (error, stack) {
+      log(
+        'Could not start legacy purchase',
+        name: 'pay_kit',
+        error: error,
+        stackTrace: stack,
+      );
+      _reject(orderId, PayMessageKey.payFailed);
     }
   }
 
-  void _listenToPurchaseUpdated(
-    List<PurchaseDetails> purchaseDetailsList,
-    ReceiptCallback? receiptCallback,
+  void _reject(String order, PayMessageKey error) {
+    if (!_legacy.owns(order)) return;
+    _legacy.release();
+    _toast(error);
+  }
+
+  Future<void> _deliverLegacy(
+    PurchaseDetails purchase,
+    ReceiptCallback? callback,
   ) async {
-    final config = payConfigHolder.config;
-
-    for (PurchaseDetails purchase in purchaseDetailsList) {
-      config.log("BuyEngine", "购买状态更新: ${purchase.productID}, status: ${purchase.status}");
-
-      if (purchase.status == PurchaseStatus.pending) {
-        config.log("BuyEngine", "支付等待中: ${purchase.productID}");
-      } else if (purchase.status == PurchaseStatus.canceled) {
-        _handleCancel(purchase);
-      } else if (purchase.status == PurchaseStatus.error) {
-        _handleError(purchase);
-      } else if (purchase.status == PurchaseStatus.purchased ||
-          purchase.status == PurchaseStatus.restored) {
-        config.dismissLoading();
-        _resetPurchaseState();
-        if (Platform.isIOS) {
-          final appstoreDetail = purchase as AppStorePurchaseDetails;
-          _verifyReceipt(appstoreDetail, receiptCallback);
+    final reference = LegacyAppleCheckout.referenceOf(purchase);
+    final forThisCheckout = reference != null && _legacy.matches(reference);
+    final paid =
+        purchase.status == PurchaseStatus.purchased ||
+        purchase.status == PurchaseStatus.restored;
+    try {
+      if (paid) {
+        if (purchase is AppStorePurchaseDetails) {
+          await _legacy.deliverPaid(purchase, callback == null
+              ? null : (receipt) async { await callback(receipt); });
         }
+        return;
+      } else {
+        _toast(
+          purchase.status == PurchaseStatus.canceled
+              ? PayMessageKey.payCancel
+              : PayMessageKey.payFailed,
+        );
       }
+      if (purchase.pendingCompletePurchase) {
+        await _inAppPurchase.completePurchase(purchase);
+      }
+    } finally {
+      // The router only selects a busy page for its exact order. A callback
+      // can outlive its page, so do not release a subsequent checkout.
+      if (forThisCheckout && _legacy.matches(reference)) _legacy.release();
     }
-  }
-
-  void _handleError(PurchaseDetails purchase) async {
-    final config = payConfigHolder.config;
-
-    config.dismissLoading();
-    _resetPurchaseState();
-    config.showToast(config.getMessage(PayMessageKey.payFailed), isTip: true);
-    config.log("BuyEngine", "_handleError: 支付失败，可重新支付");
-    await _inAppPurchase.completePurchase(purchase);
-  }
-
-  void _handleCancel(PurchaseDetails purchase) async {
-    final config = payConfigHolder.config;
-
-    config.dismissLoading();
-    _resetPurchaseState();
-    config.showToast(config.getMessage(PayMessageKey.payCancel), isTip: true);
-    config.log("BuyEngine", "_handleCancel: 支付取消，可重新支付");
-    await _inAppPurchase.completePurchase(purchase);
-  }
-
-  void _verifyReceipt(
-    AppStorePurchaseDetails appstoreDetail,
-    ReceiptCallback? receiptCallback,
-  ) async {
-    receiptCallback?.call(appstoreDetail.verificationData.serverVerificationData);
-    _inAppPurchase.completePurchase(appstoreDetail);
   }
 
   void dispose() {
-    _resetPurchaseState();
+    _orders?.dispose();
+    _orders = null;
+    if (_isPurchasing) _updateOrderLoading();
+    _legacy.dispose();
     if (Platform.isIOS) {
-      final InAppPurchaseStoreKitPlatformAddition iosPlatformAddition =
-          _inAppPurchase.getPlatformAddition<InAppPurchaseStoreKitPlatformAddition>();
-      iosPlatformAddition.setDelegate(null);
+      _inAppPurchase
+          .getPlatformAddition<InAppPurchaseStoreKitPlatformAddition>()
+          .setDelegate(null);
     }
-    _subscription.cancel();
   }
 }
 

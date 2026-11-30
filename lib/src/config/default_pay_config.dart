@@ -33,6 +33,8 @@ class DefaultPayConfig implements PayConfig {
     PayMessageKey.unableConnectStore: '无法连接到商店',
     PayMessageKey.productNotFound: '未找到该商品',
     PayMessageKey.noProductToPurchase: '当前没有可购买的商品',
+    PayMessageKey.awaitingConfirmation: '该订单支付结果待确认，请核对原订单。',
+    PayMessageKey.orderClosed: '此订单已结束，请核对支付结果。如需再次购买，请创建新订单。',
     PayMessageKey.repeatRequest: '请求过于频繁，请稍后重试',
   };
 
